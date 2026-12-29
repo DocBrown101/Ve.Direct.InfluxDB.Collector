@@ -47,9 +47,9 @@ VictoriaMetrics converts Influx tags to labels, so `device` has the same meaning
 
 The writer waits ten seconds by default before draining the queue. Each request contains at most 100 complete frames; the writer sends as many requests as needed to catch up without waiting between successful requests.
 
-Change the interval with `--influxWriteInterval`. A failed batch is retried unchanged after the interval unless the server returns HTTP `422`. In that case, the writer logs the rejection and sends the next batch immediately. Any points the server already accepted are unaffected; rejected points are not retried.
+Change the interval with `--influxWriteInterval`. The writer retries a failed batch unchanged after the interval. For HTTP `400`, `401`, `403`, `404`, `413` or `422`, it logs the rejection, skips the batch and continues immediately.
 
-Serial-port readers do not wait for the writer, and frames are not dropped due to backlog. The queue has no frame limit and is held in RAM, so it can grow during a long database outage or sustained overload. Pending frames are not persisted across shutdown. Remove `--influxMaxQueuedFrames` from existing commands; it is no longer supported.
+All devices share a queue of 3,600 frames in RAM, in addition to the batch being written or retried. When the queue is full, each new frame replaces the oldest queued frame and triggers a warning. Serial-port readers do not wait for database writes.
 
 ## Auto-Discovery
 
@@ -67,7 +67,7 @@ Automatic discovery is the only mode. The former `-p`/`--port` and `--auto-disco
 - Open and read failures are isolated to the affected port and retried.
 - After five seconds without incoming bytes, the reader releases its device identity and reconnects, even if the USB adapter is still plugged in.
 - The parser discards frames larger than 4 KiB and resynchronizes on subsequent VE.Direct data.
-- Shutdown stops all readers and then disposes the selected output.
+- On shutdown, the collector stops all readers, then allows up to five seconds to send pending frames without waiting for the next write interval. If the final write fails or times out, unsent frames are lost.
 
 Frames without a non-empty `SER#` are discarded even if a previous frame included one. The collector logs a message for each affected port when it starts seeing frames without a serial number.
 

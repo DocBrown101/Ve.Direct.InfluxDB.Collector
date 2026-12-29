@@ -9,25 +9,26 @@ namespace Ve.Direct.InfluxDB.Collector.Metrics;
 internal sealed class MetricsClient : IFrameOutput
 {
     private const int MaxFramesPerBatch = 100;
+    private const int MaxQueuedFrames = 3_600;
     private readonly string metricPrefix;
     private readonly string hostName;
     private readonly Func<List<PointData>, CancellationToken, Task> writePointsToDataBase;
     private readonly InfluxDBClient? influxDBClient;
     private readonly Func<CancellationToken, Task> waitForNextWrite;
     private readonly bool calculateMissingMetrics;
-    private readonly CancellationTokenSource writerCancellation;
+    private readonly CancellationTokenSource stopWaiting = new();
+    private readonly CancellationTokenSource writerCancellation = new();
     private readonly ChannelWriter<List<PointData>> payloadWriter;
     private readonly Task writerTask;
     private int disposeState;
 
-    internal MetricsClient(CollectorConfiguration configuration, CancellationToken writerCancellationToken)
+    internal MetricsClient(CollectorConfiguration configuration)
         : this(
             configuration.InfluxMetricPrefix,
             Environment.MachineName,
             CreateDatabaseWriter(configuration),
             TimeSpan.FromSeconds(configuration.InfluxWriteInterval),
-            configuration.CalculateMissingMetrics,
-            writerCancellationToken)
+            configuration.CalculateMissingMetrics)
     {
     }
 
@@ -37,7 +38,6 @@ internal sealed class MetricsClient : IFrameOutput
         Func<List<PointData>, CancellationToken, Task> writePoints,
         TimeSpan? writeInterval = null,
         bool calculateMissingMetrics = true,
-        CancellationToken writerCancellationToken = default,
         Func<CancellationToken, Task>? waitForNextWrite = null)
         : this(
             metricPrefix,
@@ -45,7 +45,6 @@ internal sealed class MetricsClient : IFrameOutput
             new DatabaseWriter(null, writePoints),
             writeInterval ?? TimeSpan.FromSeconds(10),
             calculateMissingMetrics,
-            writerCancellationToken,
             waitForNextWrite)
     {
     }
@@ -56,7 +55,6 @@ internal sealed class MetricsClient : IFrameOutput
         DatabaseWriter databaseWriter,
         TimeSpan writeInterval,
         bool calculateMissingMetrics,
-        CancellationToken writerCancellationToken,
         Func<CancellationToken, Task>? waitForNextWrite = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(writeInterval, TimeSpan.Zero);
@@ -67,9 +65,9 @@ internal sealed class MetricsClient : IFrameOutput
         this.influxDBClient = databaseWriter.Client;
         this.waitForNextWrite = waitForNextWrite ?? (token => Task.Delay(writeInterval, token));
         this.calculateMissingMetrics = calculateMissingMetrics;
-        this.writerCancellation = CancellationTokenSource.CreateLinkedTokenSource(writerCancellationToken);
-        // shortcut: backlog lives in RAM; use a disk spool if it must survive long outages or restarts.
-        var payloadChannel = Channel.CreateUnbounded<List<PointData>>(new UnboundedChannelOptions { SingleReader = true });
+        var payloadChannel = Channel.CreateBounded<List<PointData>>(
+            new BoundedChannelOptions(MaxQueuedFrames) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest },
+            _ => ConsoleLogger.Warning("InfluxDB queue full; dropped the oldest queued frame."));
         this.payloadWriter = payloadChannel.Writer;
         this.writerTask = this.ConsumePayloadsAsync(payloadChannel.Reader);
     }
@@ -109,13 +107,15 @@ internal sealed class MetricsClient : IFrameOutput
         }
 
         this.payloadWriter.TryComplete();
-        this.writerCancellation.Cancel();
+        this.writerCancellation.CancelAfter(TimeSpan.FromSeconds(5));
+        this.stopWaiting.Cancel();
         try
         {
             this.writerTask.GetAwaiter().GetResult();
         }
         finally
         {
+            this.stopWaiting.Dispose();
             this.writerCancellation.Dispose();
             this.influxDBClient?.Dispose();
         }
@@ -192,7 +192,16 @@ internal sealed class MetricsClient : IFrameOutput
         {
             while (true)
             {
-                await this.waitForNextWrite(ct).ConfigureAwait(false);
+                try
+                {
+                    await this.waitForNextWrite(this.stopWaiting.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (this.stopWaiting.IsCancellationRequested)
+                {
+                    // Shutdown skips the interval, but allows the final writes to finish.
+                }
+
+                var flushing = this.stopWaiting.IsCancellationRequested;
                 while (true)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -214,22 +223,33 @@ internal sealed class MetricsClient : IFrameOutput
                         await this.writePointsToDataBase(batch, ct).WaitAsync(ct).ConfigureAwait(false);
                         ConsoleLogger.Debug($"InfluxDB write completed: {batch.Count} points sent.");
                     }
-                    catch (UnprocessableEntityException exception)
+                    catch (HttpException exception) when (exception is BadRequestException or UnauthorizedException
+                        or ForbiddenException or NotFoundException or RequestEntityTooLargeException or UnprocessableEntityException)
                     {
-                        ConsoleLogger.Error($"InfluxDB rejected a batch of {batch.Count} points (HTTP 422); skipping retry: {exception.Message}");
+                        ConsoleLogger.Error($"InfluxDB rejected {batch.Count} points ({exception.GetType().Name}); skipping retry: {exception.Message}");
                     }
                     catch (Exception exception) when (exception is not OperationCanceledException || !ct.IsCancellationRequested)
                     {
                         ConsoleLogger.Error(exception);
+                        if (flushing)
+                        {
+                            ConsoleLogger.Warning("Final InfluxDB write failed; unsent frames will be lost.");
+                        }
                         break;
                     }
 
                     batch.Clear();
                 }
+
+                if (flushing)
+                {
+                    return;
+                }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            ConsoleLogger.Warning("InfluxDB shutdown timed out; unsent frames may be lost.");
         }
     }
 

@@ -41,7 +41,7 @@ public static class Program
         {
             var scanInterval = TimeSpan.FromSeconds(configuration.ScanInterval);
             ConsoleLogger.Info("Starting VE.Direct collection with automatic port discovery.");
-            using var frameOutput = CreateFrameOutput(configuration, shutdown.Token);
+            using var frameOutput = CreateFrameOutput(configuration);
             var portMonitor = new VEDirectPortMonitor(frameOutput.WriteFrameData, scanInterval);
             await portMonitor.MonitorPortsAsync(shutdown.Token).ConfigureAwait(false);
 
@@ -59,16 +59,12 @@ public static class Program
         }
     }
 
-    private static IFrameOutput CreateFrameOutput(
-        CollectorConfiguration configuration,
-        CancellationToken writerCancellationToken)
+    private static IFrameOutput CreateFrameOutput(CollectorConfiguration configuration)
     {
         return configuration.Output switch
         {
             CollectorConfiguration.OutputDefinition.Console => new ConsoleClient(),
-            CollectorConfiguration.OutputDefinition.Influx => new MetricsClient(
-                configuration,
-                writerCancellationToken),
+            CollectorConfiguration.OutputDefinition.Influx => new MetricsClient(configuration),
             _ => throw new ArgumentOutOfRangeException(nameof(configuration), configuration.Output, "Unknown output.")
         };
     }

@@ -4,6 +4,7 @@ on:
     branches:
       - main
       - master
+      - dev
       - develop
       - 'releases/**'
   pull_request:
@@ -39,4 +40,5 @@ jobs:
         run: |
           dotnet-sonarscanner begin /k:"DocBrown101_Ve.Direct.InfluxDB.Collector" /o:"docbrown101" /d:sonar.host.url="https://sonarcloud.io" /d:sonar.token="$SONAR_TOKEN"
           dotnet build src/
+          dotnet test --solution src/Ve.Direct.InfluxDB.Collector.sln --no-build
           dotnet sonarscanner end /d:sonar.token="$SONAR_TOKEN"

@@ -222,8 +222,11 @@ public sealed class MetricsPipelineTests
         Assert.All(calls.ElementAt(2), line => Assert.Contains("device=HQ222", line, StringComparison.Ordinal));
     }
 
-    [Fact]
-    public async Task Writer_RejectedBatch_IsSkippedWithoutWaitingForNextInterval()
+    [Theory]
+    [InlineData(400)]
+    [InlineData(401)]
+    [InlineData(422)]
+    public async Task Writer_RejectedBatch_IsSkippedWithoutWaitingForNextInterval(int status)
     {
         using var ticks = new SemaphoreSlim(0);
         var firstWriteStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -247,7 +250,13 @@ public sealed class MetricsPipelineTests
         ticks.Release();
         await firstWriteStarted.Task.WaitAsync(timeout.Token);
         WriteFrameData(client, "HQ222", timeout.Token);
-        firstWrite.SetException(new UnprocessableEntityException("field type conflict"));
+        HttpException rejection = status switch
+        {
+            400 => new BadRequestException("invalid data"),
+            401 => new UnauthorizedException("unauthorized"),
+            _ => new UnprocessableEntityException("field type conflict")
+        };
+        firstWrite.SetException(rejection);
 
         var written = await nextBatch.Task.WaitAsync(timeout.Token);
         Assert.Equal(5, written.Length);
@@ -300,7 +309,34 @@ public sealed class MetricsPipelineTests
     }
 
     [Fact]
-    public async Task Dispose_BlockedWriter_DoesNotWaitForUnderlyingWrite()
+    public void Dispose_FullQueue_FlushesNewestFramesWithoutWaitingForInterval()
+    {
+        using var ticks = new SemaphoreSlim(0);
+        var written = new List<PointData>();
+        using var client = CreateClient((points, _) =>
+        {
+            written.AddRange(points);
+            return Task.CompletedTask;
+        }, ticks);
+
+        for (var index = 0; index <= 3_600; index++)
+        {
+            client.WriteFrameData("test", new Dictionary<string, string>
+            {
+                ["SER#"] = "HQ111",
+                ["V"] = (12000 + index).ToString()
+            }, TestContext.Current.CancellationToken);
+        }
+
+        client.Dispose();
+
+        Assert.Equal(3_600, written.Count);
+        Assert.Contains("voltage=12001i", ToLineProtocol(written[0]), StringComparison.Ordinal);
+        Assert.Contains("voltage=15600i", ToLineProtocol(written[^1]), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Dispose_BlockedWriter_StopsAfterFlushTimeout()
     {
         using var ticks = new SemaphoreSlim(0);
         var writerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -319,7 +355,7 @@ public sealed class MetricsPipelineTests
         var disposeTask = Task.Run(client.Dispose, TestContext.Current.CancellationToken);
         try
         {
-            await disposeTask.WaitAsync(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+            await disposeTask.WaitAsync(TimeSpan.FromSeconds(8), TestContext.Current.CancellationToken);
         }
         finally
         {
