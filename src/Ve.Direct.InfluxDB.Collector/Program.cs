@@ -1,62 +1,71 @@
-﻿using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Threading.Tasks;
+using System.Runtime.InteropServices;
 using McMaster.Extensions.CommandLineUtils;
 using Ve.Direct.InfluxDB.Collector.Metrics;
-using Ve.Direct.InfluxDB.Collector.ProtocolReader;
+using Ve.Direct.InfluxDB.Collector.SerialPorts;
 
-namespace Ve.Direct.InfluxDB.Collector
+namespace Ve.Direct.InfluxDB.Collector;
+
+public static class Program
 {
-    public static class Program
+    public static Task<int> Main(string[] args)
     {
-        public static int Main(string[] args)
+        var app = new CommandLineApplication();
+        var configuration = new CollectorConfiguration(app);
+        app.HelpOption();
+        app.OnExecuteAsync(ct => RunHostAsync(configuration, ct));
+        return app.ExecuteAsync(args);
+    }
+
+    private static async Task<int> RunHostAsync(CollectorConfiguration configuration, CancellationToken ct)
+    {
+        ConsoleLogger.Init(configuration.DebugOutput, "4.1.0");
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
         {
-            var app = new CommandLineApplication();
-            var config = new CollectorConfiguration(app);
-            app.HelpOption();
-            app.OnExecuteAsync(async cancellationToken =>
+            eventArgs.Cancel = true;
+            shutdown.Cancel();
+        };
+        Console.CancelKeyPress += cancelHandler;
+
+        PosixSignalRegistration? terminationRegistration = null;
+        if (!OperatingSystem.IsWindows())
+        {
+            terminationRegistration = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
             {
-                ConsoleLogger.Init(config.DebugOutput, "3.4.0");
-                ConsoleLogger.Debug($"Current output setting: {config.Output}");
-
-                try
-                {
-                    IReader reader = config.UseChecksums ? new VEDirectReaderWithChecksum(config.SerialPortName) : new VEDirectReader(config.SerialPortName);
-
-                    switch (config.Output)
-                    {
-                        case CollectorConfiguration.OutputDefinition.Console:
-                            reader.ReadSerialPortData(WriteMetricsCallback, cancellationToken);
-                            break;
-                        case CollectorConfiguration.OutputDefinition.Influx:
-                            var metricsCompositor = new MetricsCompositor(config);
-                            reader.ReadSerialPortData(metricsCompositor.SendMetricsCallback, cancellationToken);
-                            break;
-                        default:
-                            throw new InvalidEnumArgumentException(nameof(config.Output));
-                    }
-
-                    await Task.CompletedTask.ConfigureAwait(false);
-                }
-                catch (Exception e)
-                {
-                    ConsoleLogger.Error(e);
-                    Environment.Exit(1);
-                }
+                context.Cancel = true;
+                shutdown.Cancel();
             });
-
-            return app.Execute(args);
         }
 
-        private static void WriteMetricsCallback(Dictionary<string, string> serialData)
+        try
         {
-            foreach (var kvp in serialData)
-            {
-                var outputValue = kvp.Key.Equals("pid", StringComparison.CurrentCultureIgnoreCase) ? kvp.Value.GetVictronDeviceNameByPid() : kvp.Value;
-                Console.WriteLine("KeyValue: {0} - {1}", kvp.Key, outputValue);
-            }
-            Console.WriteLine("---");
+            var scanInterval = TimeSpan.FromSeconds(configuration.ScanInterval);
+            ConsoleLogger.Info("Starting VE.Direct collection with automatic port discovery.");
+            using var frameOutput = CreateFrameOutput(configuration);
+            var portMonitor = new VEDirectPortMonitor(frameOutput.WriteFrameData, scanInterval);
+            await portMonitor.MonitorPortsAsync(shutdown.Token).ConfigureAwait(false);
+
+            return 0;
         }
+        catch (Exception exception)
+        {
+            ConsoleLogger.Error(exception);
+            return 1;
+        }
+        finally
+        {
+            terminationRegistration?.Dispose();
+            Console.CancelKeyPress -= cancelHandler;
+        }
+    }
+
+    private static IFrameOutput CreateFrameOutput(CollectorConfiguration configuration)
+    {
+        return configuration.Output switch
+        {
+            CollectorConfiguration.OutputDefinition.Console => new ConsoleClient(),
+            CollectorConfiguration.OutputDefinition.Influx => new MetricsClient(configuration),
+            _ => throw new ArgumentOutOfRangeException(nameof(configuration), configuration.Output, "Unknown output.")
+        };
     }
 }

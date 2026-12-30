@@ -1,138 +1,166 @@
-﻿using System;
-using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.IO.Ports;
-using System.Linq;
-using System.Threading;
+using System.Text;
 
-namespace Ve.Direct.InfluxDB.Collector.ProtocolReader
+namespace Ve.Direct.InfluxDB.Collector.ProtocolReader;
+
+internal sealed class VEDirectReader(string serialPortName)
 {
-    public class VEDirectReader : IReader
+    private const int MaxFrameBytes = 4096;
+    private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(5);
+    private readonly Dictionary<string, string> currentFrame = [];
+    private readonly StringBuilder field = new();
+    private ReadState state = ReadState.SeekHeader;
+    private int frameLength;
+    private byte checksumSum;
+    private string currentKey = string.Empty;
+
+    internal IReadOnlyDictionary<string, string> LastFrame { get; private set; }
+        = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>());
+
+    internal bool ProcessInputByte(byte inputByte)
     {
-        private readonly Dictionary<string, string> serialData;
-        private readonly string serialPortName;
-        private const char HEADER1 = '\r';
-        private const char HEADER2 = '\n';
-        private const char HEXMARKER = ':';
-        private const char DELIMITER = '\t';
+        var character = Convert.ToChar(inputByte);
 
-        private ReadState state = ReadState.WAIT_HEADER;
-        private byte bytes_sum = 0;
-        private string key = string.Empty;
-        private string value = string.Empty;
-
-        private enum ReadState
+        if (character == ':' && this.state != ReadState.InChecksum)
         {
-            HEX,
-            WAIT_HEADER,
-            IN_KEY,
-            IN_VALUE,
-            IN_CHECKSUM
-        }
-
-        public VEDirectReader(string serialPortName)
-        {
-            this.serialData = new Dictionary<string, string>();
-            this.serialPortName = serialPortName ?? SerialPort.GetPortNames().FirstOrDefault() ?? throw new NotSupportedException("No serial port found to read VE.Direct data!");
-
-            ConsoleLogger.Info($"Using Port: {this.serialPortName}");
-            ConsoleLogger.Info($"Collect Metrics ...");
-        }
-
-        public bool ProcessInputByte(byte inputByte)
-        {
-            var inputByteAsChar = Convert.ToChar(inputByte);
-
-            if (inputByteAsChar == HEXMARKER && this.state != ReadState.IN_CHECKSUM)
-            {
-                this.state = ReadState.HEX;
-            }
-
-            if (this.state != ReadState.HEX)
-            {
-                this.bytes_sum += inputByte;
-            }
-
-            switch (this.state)
-            {
-                case ReadState.WAIT_HEADER:
-                    if (inputByteAsChar == HEADER1) this.state = ReadState.WAIT_HEADER;
-                    else if (inputByteAsChar == HEADER2) this.state = ReadState.IN_KEY;
-                    break;
-
-                case ReadState.IN_KEY:
-                    if (inputByteAsChar == DELIMITER)
-                    {
-                        this.state = this.key == "Checksum"
-                            ? ReadState.IN_CHECKSUM
-                            : ReadState.IN_VALUE;
-                    }
-                    else
-                    {
-                        this.key += inputByteAsChar;
-                    }
-                    break;
-
-                case ReadState.IN_VALUE:
-                    if (inputByteAsChar == HEADER1)
-                    {
-                        this.state = ReadState.WAIT_HEADER;
-                        if (this.serialData.ContainsKey(this.key))
-                            this.serialData[this.key] = this.value;
-                        else
-                            this.serialData.Add(this.key, this.value);
-                        this.key = "";
-                        this.value = "";
-                    }
-                    else
-                    {
-                        this.value += inputByteAsChar;
-                    }
-                    break;
-
-                case ReadState.IN_CHECKSUM:
-                    this.key = "";
-                    this.value = "";
-                    this.state = ReadState.WAIT_HEADER;
-                    if (this.bytes_sum == 0)
-                    {
-                        this.bytes_sum = 0;
-                        return true;
-                    }
-                    ConsoleLogger.Info($"Warning: bytes_sum = {this.bytes_sum}");
-                    this.bytes_sum = 0;
-                    break;
-
-                case ReadState.HEX:
-                    this.bytes_sum = 0;
-                    if (inputByteAsChar == HEADER2) this.state = ReadState.WAIT_HEADER;
-                    break;
-
-                default:
-                    throw new ArgumentOutOfRangeException(string.Format("Unknown readstate {0}", this.state));
-            }
+            this.ResetFrame();
+            this.state = ReadState.Hex;
             return false;
         }
 
-        public void ReadSerialPortData(Action<Dictionary<string, string>> callbackFunction, CancellationToken ct)
+        if (this.state == ReadState.Hex)
         {
-            using var serialPort = new SerialPort(this.serialPortName, 19200);
-            serialPort.ReadTimeout = 5000;
-            serialPort.Open();
-
-            while (!ct.IsCancellationRequested)
+            if (character == '\n')
             {
-                var inputByte = (byte)serialPort.ReadByte();
-                if (inputByte == 0)
+                this.state = ReadState.SeekHeader;
+            }
+
+            return false;
+        }
+
+        if (this.frameLength == MaxFrameBytes
+            || (this.state == ReadState.InKey && character is '\r' or '\n')
+            || (this.state == ReadState.WaitHeader && character != '\n'))
+        {
+            this.ResetFrame();
+        }
+
+        if (this.state == ReadState.SeekHeader && character != '\r')
+        {
+            return false;
+        }
+
+        this.frameLength++;
+        this.checksumSum += inputByte;
+        switch (this.state)
+        {
+            case ReadState.SeekHeader:
+                this.state = ReadState.WaitHeader;
+                break;
+            case ReadState.WaitHeader:
+                this.state = ReadState.InKey;
+                break;
+            case ReadState.InKey:
+                if (character == '\t')
                 {
-                    continue;
+                    this.currentKey = this.field.ToString();
+                    this.field.Clear();
+                    this.state = this.currentKey == "Checksum" ? ReadState.InChecksum : ReadState.InValue;
+                }
+                else
+                {
+                    this.field.Append(character);
+                }
+                break;
+            case ReadState.InValue:
+                if (character == '\r')
+                {
+                    this.currentFrame[this.currentKey] = this.field.ToString();
+                    this.field.Clear();
+                    this.state = ReadState.WaitHeader;
+                }
+                else
+                {
+                    this.field.Append(character);
+                }
+                break;
+            case ReadState.InChecksum:
+                var isValid = this.checksumSum == 0;
+                if (isValid)
+                {
+                    this.LastFrame = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(this.currentFrame));
+                }
+                else
+                {
+                    ConsoleLogger.Info($"Ignoring VE.Direct frame with invalid checksum ({this.checksumSum}).");
                 }
 
-                var allBytesReceived = this.ProcessInputByte(inputByte);
-                if (allBytesReceived)
+                this.ResetFrame();
+                return isValid;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(this.state), this.state, "Unknown reader state.");
+        }
+
+        return false;
+    }
+
+    internal async Task ReadFramesUntilDisconnectedAsync(
+        Action<IReadOnlyDictionary<string, string>, CancellationToken> processFrame,
+        CancellationToken cancellationToken)
+    {
+        using var serialPort = new SerialPort(serialPortName, 19200);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var cancellationRegistration = cancellationToken.Register(serialPort.Dispose);
+            serialPort.Open();
+            ConsoleLogger.Info($"Opened serial port {serialPortName}.");
+            var buffer = new byte[256];
+
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                var bytesRead = await serialPort.BaseStream
+                    .ReadAsync(buffer.AsMemory(), cancellationToken).AsTask()
+                    .WaitAsync(ReadTimeout, cancellationToken)
+                    .ConfigureAwait(false);
+                if (bytesRead == 0)
                 {
-                    callbackFunction(this.serialData);
+                    throw new IOException($"Serial port {serialPortName} was disconnected.");
+                }
+
+                for (var index = 0; index < bytesRead; index++)
+                {
+                    if (this.ProcessInputByte(buffer[index]))
+                    {
+                        processFrame(this.LastFrame, cancellationToken);
+                    }
                 }
             }
         }
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            // Disposing SerialPort to unblock a read produces platform-specific exception types.
+        }
+    }
+
+    private void ResetFrame()
+    {
+        this.currentFrame.Clear();
+        this.field.Clear();
+        this.frameLength = 0;
+        this.checksumSum = 0;
+        this.currentKey = string.Empty;
+        this.state = ReadState.SeekHeader;
+    }
+
+    private enum ReadState
+    {
+        Hex,
+        SeekHeader,
+        WaitHeader,
+        InKey,
+        InValue,
+        InChecksum
     }
 }
