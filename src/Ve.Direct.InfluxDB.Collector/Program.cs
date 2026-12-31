@@ -18,7 +18,7 @@ public static class Program
 
     private static async Task<int> RunHostAsync(CollectorConfiguration configuration, CancellationToken ct)
     {
-        ConsoleLogger.Init(configuration.DebugOutput, "4.1.0");
+        ConsoleLogger.Init(configuration.DebugOutput, "4.1.1");
         using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(ct);
         ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
         {
