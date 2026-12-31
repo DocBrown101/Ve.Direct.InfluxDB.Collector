@@ -40,11 +40,15 @@ internal sealed class MetricsTransmissionModel
 
     internal void CalculateMissingMetrics()
     {
-        if (this.LoadCurrentMilliamps is null
-            && this.LoadState > 0
-            && this.BatteryCurrentMilliamps < 0)
+        if (this.LoadState > 0 && this.BatteryCurrentMilliamps < 0)
         {
-            this.LoadCurrentMilliamps = Math.Abs(this.BatteryCurrentMilliamps.Value);
+            // With all consumers on the load output, discharge current estimates the minimum load.
+            var dischargeCurrent = Math.Abs(this.BatteryCurrentMilliamps.Value);
+            if (this.LoadCurrentMilliamps is null
+                || (this.BatteryVoltageMillivolts > 0 && this.LoadCurrentMilliamps < dischargeCurrent))
+            {
+                this.LoadCurrentMilliamps = dischargeCurrent;
+            }
         }
 
         if (this.BatteryVoltageMillivolts > 0 && this.BatteryCurrentMilliamps is not null)
